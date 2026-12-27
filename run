@@ -1,0 +1,13 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+if [ "$#" -ne 2 ]; then
+    echo "Usage: ./run BLUETOOTH_ADDRESS USB_UDID" >&2
+    exit 2
+fi
+/usr/bin/python3 -u bluez_hid.py --peer "$1" &
+hid=$!
+.venv/bin/python -u vnc.py --udid "$2" &
+vnc=$!
+trap 'kill "$hid" "$vnc" 2>/dev/null || true; wait || true' EXIT
+wait -n
