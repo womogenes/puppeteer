@@ -1,7 +1,9 @@
-"""Local, single-viewer RFB 3.8 server for an iPhone."""
+"""
+Local, single-viewer RFB 3.8 server for an iPhone.
+"""
+
 import argparse
 import asyncio
-import base64
 import contextlib
 import io
 import json
@@ -19,13 +21,38 @@ SOCKET = f"/run/user/{os.getuid()}/puppeteer-hid.sock"
 VERSION = b"RFB 003.008\n"
 FORMAT = ">BBBBHHHBBB3x"
 DEFAULT = pack(FORMAT, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
-MODS = {0xffe1: "SHIFT", 0xffe2: "SHIFT", 0xffe3: "CTRL", 0xffe4: "CTRL",
-        0xffe7: "CMD", 0xffe8: "CMD", 0xffe9: "ALT", 0xffea: "ALT",
-        0xffeb: "CMD", 0xffec: "CMD"}
-KEYS = {0xff08: "BACKSPACE", 0xff09: "TAB", 0xff0d: "ENTER", 0xff1b: "ESC",
-        0xffff: "DELETE", 0xff8d: "ENTER", 32: "SPACE",
-        **dict(enumerate("HOME LEFT UP RIGHT DOWN PAGEUP PAGEDOWN END".split(), 0xff50)),
-        **{0xffbd + n: f"F{n}" for n in range(1, 13)}}
+
+# RFB uses X11 keysyms. The iPhone expects USB HID usages and a modifier byte.
+CTRL, SHIFT, ALT, COMMAND = 1, 2, 4, 8
+MODIFIERS = {
+    0xFFE1: SHIFT, 0xFFE2: SHIFT,
+    0xFFE3: CTRL, 0xFFE4: CTRL,
+    0xFFE7: COMMAND, 0xFFE8: COMMAND,  # Meta
+    0xFFE9: ALT, 0xFFEA: ALT,
+    0xFFEB: COMMAND, 0xFFEC: COMMAND,  # Super
+}
+KEYS = {
+    0xFF08: 0x2A,  # Backspace
+    0xFF09: 0x2B,  # Tab
+    0xFF0D: 0x28,  # Return
+    0xFF8D: 0x28,  # Keypad Enter
+    0xFF1B: 0x29,  # Escape
+    0xFFFF: 0x4C,  # Delete
+    0x20: 0x2C,    # Space
+    **dict(enumerate(range(0x3A, 0x46), 0xFFBE)),  # F1–F12
+    # Home, Left, Up, Right, Down, Page Up, Page Down, End
+    **dict(enumerate((0x4A, 0x50, 0x52, 0x4F, 0x51, 0x4B, 0x4E, 0x4D), 0xFF50)),
+}
+SHIFTED = set()
+for start, plain, shifted in (
+    (0x04, "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+    (0x1E, "1234567890", "!@#$%^&*()"),
+    (0x2D, "-=[]\\", "_+{}|"),
+    (0x33, ";'`,./", ':"~<>?'),
+):
+    for usage, (key, alt) in enumerate(zip(plain, shifted, strict=True), start):
+        KEYS[ord(key)] = KEYS[ord(alt)] = usage
+        SHIFTED.add(ord(alt))
 
 
 async def hid(command):
@@ -51,27 +78,18 @@ class Input:
         self.position = None
 
     async def key(self, down, symbol):
-        if symbol in MODS:
-            (self.mods.add if down else self.mods.discard)(symbol)
-            return
-        if not down:
-            return
-        mods = {MODS[key] for key in self.mods}
-        key = KEYS.get(symbol)
-        if 33 <= symbol <= 126:
-            key = chr(symbol)
-            if not mods:
-                encoded = base64.b64encode(key.encode()).decode()
-                await hid(f"TYPE64 8 {encoded}")
-                return
-            if key == "+":
-                mods.add("SHIFT")
-                key = "="
-            if key.isupper():
-                mods.add("SHIFT")
-            key = key.lower()
-        if key:
-            await hid("CHORD " + "+".join([*sorted(mods), key]))
+        if symbol in MODIFIERS:
+            if down:
+                self.mods.add(symbol)
+            else:
+                self.mods.discard(symbol)
+        elif down and symbol in KEYS:
+            modifier = SHIFT if symbol in SHIFTED else 0
+            for key in self.mods:
+                modifier |= MODIFIERS[key]
+            await hid(f"KEY {modifier} {KEYS[symbol]}")
+            if not self.mods and 33 <= symbol <= 126:
+                await asyncio.sleep(0.016)
 
     async def pointer(self, mask, x, y):
         point = min(x, self.width - 1), min(y, self.height - 1)
@@ -114,31 +132,38 @@ def pixels(png, size, fmt, rect):
     with Image.open(io.BytesIO(png)) as image:
         if image.size != size:
             raise ValueError("Screen size changed. Reconnect the viewer.")
-        return image.crop((x, y, x+w, y+h)).convert("RGB").tobytes("raw", mode)
+        rgb = image.crop((x, y, x + w, y + h)).convert("RGB")
+        if mode in {"BGRX", "RGBX", "XRGB", "XBGR"}:
+            return rgb.tobytes("raw", mode)
+        # Pillow has no raw packer for layouts with red or blue in the middle.
+        channels = dict(zip("RGB", rgb.split()))
+        channels["X"] = Image.new("L", rgb.size)
+        return Image.merge("RGBA", [channels[c] for c in mode]).tobytes()
 
 
 async def session(reader, writer, camera):
     read = reader.readexactly
-    writer.write(VERSION)
-    if await read(12) != VERSION:
-        raise ValueError("RFB 3.8 required")
-    writer.write(b"\x01\x01")
-    if await read(1) != b"\x01":
-        return
-    writer.write(bytes(4))
-    await read(1)
+    # A stalled handshake would otherwise monopolize the single viewer slot.
+    async with asyncio.timeout(10):
+        writer.write(VERSION)
+        if await read(12) != VERSION:
+            raise ValueError("RFB 3.8 required")
+        writer.write(b"\x01\x01")
+        if await read(1) != b"\x01":
+            return
+        writer.write(bytes(4))
+        await read(1)
     png = await asyncio.wait_for(camera.get_screenshot(), 6)
     with Image.open(io.BytesIO(png)) as image:
         size = image.size
     inputs = Input(*size)
     writer.write(pack(">HH", *size) + DEFAULT + pack(">I", 6) + b"iPhone")
-    fmt = DEFAULT
     updates = asyncio.Queue(maxsize=2)
 
     async def frames():
         nonlocal png
         while True:
-            rect = await updates.get()
+            rect, fmt = await updates.get()
             if png is None:
                 png = await asyncio.wait_for(camera.get_screenshot(), 6)
             data = await asyncio.to_thread(pixels, png, size, fmt, rect)
@@ -148,24 +173,24 @@ async def session(reader, writer, camera):
             await writer.drain()
 
     async def messages():
-        nonlocal fmt
+        fmt = DEFAULT
         while True:
             kind = (await read(1))[0]
-            if kind == 0:
+            if kind == 0:  # SetPixelFormat
                 fmt = (await read(19))[3:]
-            elif kind == 2:
+            elif kind == 2:  # SetEncodings (raw is always available)
                 count, = unpack(">xH", await read(3))
                 await read(count * 4)
-            elif kind == 3:
+            elif kind == 3:  # FramebufferUpdateRequest
                 x, y, w, h = unpack(">xHHHH", await read(9))
-                if not w or not h or x+w > size[0] or y+h > size[1]:
+                if not w or not h or x + w > size[0] or y + h > size[1]:
                     raise ValueError("Invalid framebuffer request")
-                await updates.put((x, y, w, h))
+                await updates.put(((x, y, w, h), fmt))
             elif kind == 4:
                 await inputs.key(*unpack(">BxxI", await read(7)))
             elif kind == 5:
                 await inputs.pointer(*unpack(">BHH", await read(5)))
-            elif kind == 6:
+            elif kind == 6:  # Discard clipboard data
                 length, = unpack(">xxxI", await read(7))
                 if length > 1048576:
                     raise ValueError("Clipboard too large")
@@ -214,7 +239,7 @@ async def main(udid, port):
     else:
         raise SystemExit("Check the HID daemon and reconnect the iPhone in Bluetooth settings.")
     async with await asyncio.start_server(client, "127.0.0.1", port) as server:
-        print(f"Listening on 127.0.0.1:{port}")
+        print(f"Ready. Connect with: vncviewer -FullColor 127.0.0.1::{port}")
         await server.serve_forever()
 
 
@@ -227,3 +252,5 @@ if __name__ == "__main__":
         asyncio.run(main(args.udid, args.port))
     except KeyboardInterrupt:
         pass
+    except OSError as exc:
+        raise SystemExit(f"VNC startup failed: {exc}") from None

@@ -1,13 +1,45 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -eu
 cd "$(dirname "$0")"
-if [ "$#" -ne 2 ]; then
-    echo "Usage: ./run BLUETOOTH_ADDRESS USB_UDID" >&2
-    exit 2
+
+usage() {
+    echo "Usage: ./run check | pair | BLUETOOTH_ADDRESS USB_UDID"
+    exit "$1"
+}
+
+case "${1:-}" in
+    -h|--help) usage 0 ;;
+    pair)
+        [[ $# == 1 ]] || usage 2 >&2
+        exec /usr/bin/python3 bluez_hid.py --pair --name Puppeteer
+        ;;
+    check)
+        [[ $# == 1 ]] || usage 2 >&2
+        for tool in uv bluetoothctl idevice_id idevicepair; do
+            command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+        done
+        /usr/bin/python3 -c 'import bluez_hid'
+        uv run --locked python -c 'import vnc'
+        echo "Dependencies installed."
+        exit 0
+        ;;
+esac
+
+[[ $# == 2 && -n $1 && $2 =~ ^[[:xdigit:]]+(-[[:xdigit:]]+)?$ ]] || usage 2 >&2
+if [[ -e /run/user/$UID/puppeteer-hid.sock ]]; then
+    echo "HID socket in use. Check for another session." >&2
+    exit 1
 fi
+
+cleanup() {
+    kill "$hid" "$vnc" 2>/dev/null || true
+    wait
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
 /usr/bin/python3 -u bluez_hid.py --peer "$1" &
 hid=$!
-.venv/bin/python -u vnc.py --udid "$2" &
+uv run --locked python -u vnc.py --udid "$2" &
 vnc=$!
-trap 'kill "$hid" "$vnc" 2>/dev/null || true; wait || true' EXIT
+trap cleanup EXIT
 wait -n

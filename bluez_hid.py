@@ -1,7 +1,8 @@
-"""Serve the project's keyboard and mouse reports over the laptop's Bluetooth."""
+"""
+Serve the project's keyboard and mouse reports over the laptop's Bluetooth.
+"""
 
 import argparse
-import base64
 import contextlib
 import json
 import os
@@ -213,8 +214,8 @@ class HidApplication(dbus.service.Object):
             self.position = None
         return {"ok": True, "ble_connected": any(reports.values()), "reports": reports}
 
-    def tap(self, modifier, usages):
-        self.keyboard.send(bytes([modifier, 0, *usages]).ljust(8, b"\0"))
+    def tap(self, modifier, usage):
+        self.keyboard.send(struct.pack("BxB5x", modifier, usage))
         try:
             time.sleep(0.022)
         finally:
@@ -241,16 +242,11 @@ class HidApplication(dbus.service.Object):
         verb, _, args = command.strip().partition(" ")
         if verb == "STATUS":
             return self.status()
-        if verb == "TYPE64":
-            interval, encoded = args.split()
-            delay = max(8, min(1000, int(interval))) / 1000
-            keys = [ascii_key(char) for char in base64.b64decode(encoded, validate=True).decode("ascii")]
-            for modifier, usage in keys:
-                self.tap(modifier, [usage])
-                time.sleep(delay + 0.008)
-        elif verb in {"TAP", "CHORD"}:
-            modifier, usages = chord(args)
-            self.tap(modifier, usages)
+        if verb == "KEY":
+            modifier, usage = map(int, args.split())
+            if not (0 <= modifier <= 255 and 0 <= usage <= 101):
+                raise ValueError("Invalid HID key report")
+            self.tap(modifier, usage)
         elif verb == "MOVETO":
             x, y = map(int, args.split())
             if not (0 <= x <= 32767 and 0 <= y <= 32767):
@@ -262,16 +258,12 @@ class HidApplication(dbus.service.Object):
                 self.move(x=first, y=second)
             else:
                 self.move(wheel=first, pan=second)
-        elif verb in {"CLICK", "MOUSEDOWN", "MOUSEUP"}:
-            mask = BUTTONS.get(args.lower())
+        elif verb in {"MOUSEDOWN", "MOUSEUP"}:
+            mask = {"LEFT": 1, "RIGHT": 2, "MIDDLE": 4}.get(args)
             if not mask:
                 raise ValueError(f"Unknown button: {args}")
-            if verb in {"CLICK", "MOUSEDOWN"}:
-                self.pointer(self.buttons | mask, self.position)
-            if verb == "CLICK":
-                time.sleep(0.024)
-            if verb in {"CLICK", "MOUSEUP"}:
-                self.pointer(self.buttons & ~mask, self.position)
+            buttons = self.buttons | mask if verb == "MOUSEDOWN" else self.buttons & ~mask
+            self.pointer(buttons, self.position)
         elif verb == "RELEASE":
             if self.keyboard.ready:
                 self.keyboard.send(bytes(8))
@@ -282,51 +274,6 @@ class HidApplication(dbus.service.Object):
         else:
             raise ValueError(f"Unknown command: {verb}")
         return {"ok": True}
-
-
-MODIFIERS = {"CTRL": 1, "CONTROL": 1, "SHIFT": 2, "ALT": 4, "OPTION": 4,
-             "GUI": 8, "CMD": 8, "COMMAND": 8, "META": 8}
-KEYS = {"ENTER": 0x28, "RETURN": 0x28, "ESC": 0x29, "ESCAPE": 0x29,
-        "BACKSPACE": 0x2A, "TAB": 0x2B, "SPACE": 0x2C, "CAPSLOCK": 0x39,
-        **{f"F{number}": 0x39 + number for number in range(1, 13)},
-        **dict(zip("HOME PAGEUP DELETE END PAGEDOWN RIGHT LEFT DOWN UP".split(), range(0x4A, 0x53)))}
-BUTTONS = {"left": 1, "right": 2, "middle": 4, "back": 8, "forward": 16}
-ASCII_KEYS = {
-    **{key: (0, index) for index, key in enumerate("abcdefghijklmnopqrstuvwxyz", 4)},
-    **{key: (2, index) for index, key in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 4)},
-    **{key: (0, index) for index, key in enumerate("1234567890", 0x1E)},
-    **{key: (2, index) for index, key in enumerate("!@#$%^&*()", 0x1E)},
-    **{key: (0, index) for index, key in enumerate("-=[]\\", 0x2D)},
-    **{key: (2, index) for index, key in enumerate("_+{}|", 0x2D)},
-    **{key: (0, index) for index, key in enumerate(";'\x60,./", 0x33)},
-    **{key: (2, index) for index, key in enumerate(':"~<>?', 0x33)},
-    "\n": (0, 0x28), "\r": (0, 0x28), "\t": (0, 0x2B), " ": (0, 0x2C),
-}
-
-
-def ascii_key(key):
-    try:
-        return ASCII_KEYS[key]
-    except KeyError:
-        raise ValueError(f"Unsupported US keyboard character: {key!r}") from None
-
-
-def chord(args):
-    modifier = 0
-    usages = []
-    for raw in ("+",) if args == "+" else args.split("+"):
-        key = raw.strip().upper()
-        if key in MODIFIERS:
-            modifier |= MODIFIERS[key]
-        elif key in KEYS:
-            usages.append(KEYS[key])
-        else:
-            shift, usage = ascii_key(raw.strip().lower())
-            modifier |= shift
-            usages.append(usage)
-    if len(usages) > 6:
-        raise ValueError("At most six non-modifier keys are allowed")
-    return modifier, usages
 
 
 class Advertisement(dbus.service.Object):
@@ -369,7 +316,7 @@ def main():
     parser.add_argument("--adapter", default="hci0")
     parser.add_argument("--name", default=socket.gethostname().split(".", 1)[0])
     args = parser.parse_args()
-    if args.peer and not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.peer):
+    if args.peer is not None and not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.peer):
         parser.error("--peer must be a Bluetooth address")
 
     runtime = Path(f"/run/user/{os.getuid()}")
@@ -455,4 +402,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except dbus.DBusException as exc:
+        raise SystemExit(
+            f"BlueZ: {exc}. Check the Bluetooth service, adapter and paired device."
+        ) from None

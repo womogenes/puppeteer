@@ -1,0 +1,9 @@
+[project]
+name = "puppeteer"
+version = "0.1.0"
+description = "Control an iPhone from Linux with USB screen capture and Bluetooth LE input"
+requires-python = ">=3.11"
+dependencies = [
+    "pillow==12.3.0",
+    "pymobiledevice3==11.10.4",
+]

@@ -1,45 +1,52 @@
 # Puppeteer
 
-Control one iPhone from a Linux laptop. USB carries screen captures. The
-laptop advertises a Bluetooth LE keyboard and mouse through BlueZ. Both
-connections are required. No ESP32, AirPlay or iPhone app is needed.
+Control an iPhone from a VNC viewer on Linux. USB carries screenshots.
+Bluetooth LE carries keyboard and mouse input. Both connections are required.
 
-## Prepare the laptop
-
-Use Ubuntu 24.04 with a BLE adapter that supports peripheral mode and
-advertising. Run as your desktop user. The default adapter is hci0.
-The USB tunnel targets recent iOS versions with CoreDeviceProxy support
-(iOS 17.4+). The original setup used iOS 18.
-
-```sh
-sudo apt install bluez python3-dbus python3-gi python3-venv usbmuxd libimobiledevice-utils tigervnc-viewer
-sudo systemctl enable --now bluetooth
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+```text
+iPhone -- USB --> vnc.py -- localhost:5900 --> VNC viewer
+iPhone <-- BLE -- bluez_hid.py <-- vnc.py <-- keys and pointer
 ```
 
-## Connect USB
+## Setup
 
-Connect only the intended iPhone with a data cable. Unlock it, run
-`idevicepair pair`, accept **Trust** on the phone and repeat if prompted.
+You need iOS 17.4 or later, a USB data cable, and a Bluetooth adapter
+(`hci0`) that supports LE advertising in peripheral mode. The original
+setup used iOS 18.
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+On Ubuntu 24.04, run these commands from the repository root.
+
+```sh
+sudo apt install bluez python3-dbus python3-gi usbmuxd libimobiledevice-utils tigervnc-viewer
+sudo systemctl enable --now bluetooth
+./run check
+```
+
+`./run check` installs the locked Python dependencies through uv and checks
+the host tools. BlueZ uses the system Python for D-Bus and GLib.
+
+### USB
+
+Connect only the intended phone. Unlock it, run `idevicepair pair`, tap
+**Trust** and repeat the command if prompted.
+
 Enable **Settings → Privacy & Security → Developer Mode**, restart and
 confirm on the phone. If the switch is missing, first run
-`.venv/bin/pymobiledevice3 amfi reveal-developer-mode`.
+`uv run --locked pymobiledevice3 amfi reveal-developer-mode`.
 
 ```sh
 idevice_id -l
-.venv/bin/pymobiledevice3 mounter auto-mount
+uv run --locked pymobiledevice3 mounter auto-mount
 ```
 
 Save the USB identifier (UDID) printed by the first command. The second
-may download a developer disk image. Repeat the mount after a phone reboot
-if capture fails.
+may download a developer disk image.
 
-## Pair Bluetooth once
+### Bluetooth
 
 Enable **Settings → Accessibility → Touch → AssistiveTouch** on the phone.
-In a laptop terminal start `bluetoothctl` and enter these commands. Keep it
-open to confirm the pairing request.
+Start `bluetoothctl` on the laptop and enter
 
 ```text
 power on
@@ -49,44 +56,53 @@ pairable on
 discoverable on
 ```
 
-In a second terminal run the following from this directory.
+Run `./run pair` in a second terminal. Select **Puppeteer** on the phone
+under Bluetooth or **AssistiveTouch → Devices → Bluetooth Devices**.
+Confirm only the intended pairing. Back in `bluetoothctl`, run
 
-```sh
-/usr/bin/python3 bluez_hid.py --pair --name Puppeteer
+```text
+devices Bonded
+discoverable off
+pairable off
+quit
 ```
 
-On the iPhone select **Puppeteer** under Bluetooth or AssistiveTouch →
-Devices → Bluetooth Devices. Confirm only the intended pairing. In
-bluetoothctl run `devices Bonded` and record the iPhone's Bluetooth address.
-Run `discoverable off` and `pairable off`, then quit bluetoothctl.
-Stop pairing mode with Ctrl+C. It accepts new subscriptions but has no
-input socket. Normal mode permits only the specified bonded device.
+Save the iPhone's Bluetooth address. Stop `./run pair` with Ctrl+C.
 
-## Run
+## Connect
 
-Replace both placeholders with the identifiers for the same phone.
-Keep it unlocked for capture. If needed, tap the laptop in iPhone
-Bluetooth settings to reconnect. Normal mode advertises the laptop hostname.
+Use the Bluetooth address and USB UDID of the same phone. Keep it unlocked.
 
 ```sh
-./run AA:BB:CC:DD:EE:FF YOUR_USB_UDID
+./run AA:BB:CC:DD:EE:FF 00008020-0000000000000000
 ```
 
-Once all three HID reports are subscribed, open another terminal and run
-`vncviewer -FullColor 127.0.0.1::5900`. Use Ctrl+C in the first terminal to
-stop both processes. The daemon re-advertises if two checks five seconds
-apart find missing subscriptions. If you killed it abruptly, check that
-no daemon is running before removing a stale
-`/run/user/$(id -u)/puppeteer-hid.sock`.
+Once the keyboard and both pointer reports are subscribed, the launcher
+prints **Ready**. In another terminal, run
 
-For optional browser access, install `novnc websockify` with apt and run
+```sh
+vncviewer -FullColor 127.0.0.1::5900
+```
+
+The server accepts one RFB 3.8 viewer on loopback without a password.
+Use a trusted computer. Press Ctrl+C in the launcher terminal to stop.
+
+Super maps to Command on a US keyboard. Click, drag and scroll use
+AssistiveTouch. Drag scaling is approximate and tuned for an iPhone XR.
+Clipboard sync is disabled.
+
+For browser access, install `novnc` and `websockify`, then run
 `websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900`.
-Open [noVNC](http://127.0.0.1:6080/vnc.html) and click Connect. Stop
-websockify when done. Both listeners are unauthenticated. Keep them on
-loopback and use only on a trusted laptop.
+Open [noVNC](http://127.0.0.1:6080/vnc.html) and click **Connect**.
+Stop this unauthenticated proxy separately with Ctrl+C.
 
-The server supports one RFB 3.8 viewer, raw full-color frames, US keyboard
-taps and shortcuts (Super maps to Command), clicks, drags and wheel input.
-Clipboard sync is disabled. Reconnect after rotation or a USB interruption.
-Drag scaling is approximate and was tuned for an iPhone XR. A Bluetooth
-“Connected” label alone does not guarantee all three input subscriptions.
+## Troubleshooting
+
+- **Waiting for subscriptions** — Reconnect to the laptop by hostname in
+  iPhone Bluetooth settings. Restart the launcher if it timed out.
+- **Capture stopped** — Reconnect the viewer after rotation or a USB
+  interruption. Repeat the mount command after a phone reboot.
+- **HID socket in use** — Check `pgrep -af bluez_hid.py` before removing
+  a stale `/run/user/$(id -u)/puppeteer-hid.sock`.
+
+Run `./tests/run` to test the VNC protocol and input reports without a phone.
